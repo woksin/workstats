@@ -6,6 +6,7 @@
 //! line reader, file discovery, and `load_files`, the cache-aware driver that turns a
 //! provider's parser into sessions.
 
+pub(crate) mod archive;
 mod claude;
 mod codex;
 mod copilot_cli;
@@ -14,6 +15,7 @@ mod events;
 mod gemini;
 mod opencode;
 mod pi;
+pub(crate) mod prompts;
 pub(crate) mod titles;
 
 pub use claude::read_claude_sessions_indexed;
@@ -291,57 +293,65 @@ fn for_json_lines<T: for<'de> Deserialize<'de>>(
     path: &Path,
     max_line_bytes: usize,
     parsed: &mut ParsedFile,
-    mut consume: impl FnMut(T),
+    consume: impl FnMut(T),
 ) {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            parsed.diagnostics.unreadable_files += 1;
-            parsed.diagnostics.warn(format!(
-                "unreadable transcript skipped: {}: {error}",
-                path.display()
-            ));
-            return;
+    match File::open(path) {
+        Ok(file) => {
+            let mut reader = BufReader::with_capacity(128 * 1024, file);
+            if let Err(error) =
+                for_json_lines_in(&mut reader, path, max_line_bytes, parsed, consume)
+            {
+                unreadable_transcript(path, &error, parsed);
+            }
         }
-    };
-    let mut reader = BufReader::with_capacity(128 * 1024, file);
+        Err(error) => unreadable_transcript(path, &error, parsed),
+    }
+}
+
+fn unreadable_transcript(path: &Path, error: &io::Error, parsed: &mut ParsedFile) {
+    parsed.diagnostics.unreadable_files += 1;
+    parsed.diagnostics.warn(format!(
+        "unreadable transcript skipped: {}: {error}",
+        path.display()
+    ));
+}
+
+/// The line loop of `for_json_lines` over any reader; `path` only names it in warnings.
+/// Records before a read error have been consumed when it is returned.
+fn for_json_lines_in<T: for<'de> Deserialize<'de>>(
+    reader: &mut impl BufRead,
+    path: &Path,
+    max_line_bytes: usize,
+    parsed: &mut ParsedFile,
+    mut consume: impl FnMut(T),
+) -> io::Result<()> {
     let mut line_number = 0_u64;
     loop {
-        match read_bounded_line(&mut reader, max_line_bytes) {
-            Ok(None) => break,
-            Ok(Some((line, oversized))) => {
-                line_number += 1;
-                if oversized {
-                    parsed.diagnostics.malformed_lines += 1;
+        let Some((line, oversized)) = read_bounded_line(reader, max_line_bytes)? else {
+            return Ok(());
+        };
+        line_number += 1;
+        if oversized {
+            parsed.diagnostics.malformed_lines += 1;
+            parsed.diagnostics.warn(format!(
+                "oversized JSONL line skipped: {}:{line_number}",
+                path.display()
+            ));
+            continue;
+        }
+        match serde_json::from_slice(&line) {
+            Ok(record) => {
+                parsed.records_read += 1;
+                consume(record);
+            }
+            Err(_) => {
+                parsed.diagnostics.malformed_lines += 1;
+                if parsed.diagnostics.malformed_lines <= 20 {
                     parsed.diagnostics.warn(format!(
-                        "oversized JSONL line skipped: {}:{line_number}",
+                        "malformed JSONL skipped: {}:{line_number}",
                         path.display()
                     ));
-                    continue;
                 }
-                match serde_json::from_slice(&line) {
-                    Ok(record) => {
-                        parsed.records_read += 1;
-                        consume(record);
-                    }
-                    Err(_) => {
-                        parsed.diagnostics.malformed_lines += 1;
-                        if parsed.diagnostics.malformed_lines <= 20 {
-                            parsed.diagnostics.warn(format!(
-                                "malformed JSONL skipped: {}:{line_number}",
-                                path.display()
-                            ));
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                parsed.diagnostics.unreadable_files += 1;
-                parsed.diagnostics.warn(format!(
-                    "unreadable transcript skipped: {}: {error}",
-                    path.display()
-                ));
-                break;
             }
         }
     }
@@ -713,7 +723,7 @@ mod tests {
             ),
             (
                 "pi",
-                Box::new(|path| pi::parse_pi_file(path, root.path(), limit)),
+                Box::new(|path| pi::parse_pi_file(path, root.path(), &Default::default(), limit)),
             ),
         ];
         for (name, parse) in &parsers {

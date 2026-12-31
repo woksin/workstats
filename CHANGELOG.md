@@ -98,6 +98,14 @@ tag are the generated list of pull requests.
   `timesheet --summarize-with CMD` hands a digest of names and counts to a
   command you choose and uses its first line as the description, with
   `--summarize-timeout` and `--digest` to preview exactly what would be sent.
+- Archived Pi sessions. Sessions packed into a `.tar.zst`, `.tar.gz` or `.tgz`
+  under the Pi session directory are read without unpacking them, so an older
+  month no longer shrinks when its files are archived. A session that is both in
+  place and archived counts once. See
+  [Configuration](docs/configuration.md#inputs-and-index).
+- `automated_prompts` in the config: how messages from your own scripts start, so
+  they are not counted as prompts you typed in Pi. See
+  [Configuration](docs/configuration.md#automated-prompts).
 - `workstats record --branch NAME` stores the branch the work was on, so tools
   that are not read natively can still be grouped by branch, issue and feature.
 

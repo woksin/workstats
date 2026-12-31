@@ -15,6 +15,7 @@ The config file, its keys, defaults, rates, categories and aliases, plus the inp
 | GitHub Copilot Chat sessions | `~/Library/Application Support/Code/User/workspaceStorage` (macOS) |
 | OpenCode sessions | `~/.local/share/opencode/opencode.db` |
 | Pi sessions | `~/.pi/agent/sessions/--<encoded cwd>--/*.jsonl` |
+| Archived Pi sessions | `*.tar.zst`, `*.tar.gz` and `*.tgz` anywhere under the same directory |
 | Workstats Events | platform data directory (shown by `workstats sources`) |
 | Git repositories | current directory, `--dir PATH`, or `WORKSTATS_DIR` |
 
@@ -27,6 +28,22 @@ Pi resolves its own session directory from `PI_CODING_AGENT_SESSION_DIR`, then
 `PI_CODING_AGENT_DIR`, then `~/.pi/agent`, and `workstats` reads the same two
 variables — so a relocated or containerised install is found rather than
 silently reported as no activity.
+
+Old Pi sessions can be packed to save space and still count, as long as the
+archive stays under the session directory. For example, from inside it:
+
+```bash
+mkdir -p _archive
+find . -name '*.jsonl' -mtime +30 -print0 |
+  tar --null -T - -cf - | zstd --long=27 -o _archive/2026-03.tar.zst
+```
+
+Remove the originals only after checking the archive. Archives are streamed,
+never unpacked to disk, and indexed like any transcript, so only the first read
+is slow. A session that is both in place and in an archive is counted once. An
+archive last modified before the reported window is not opened, and one that is
+damaged is reported as a warning. `--describe sessions` has no titles for
+archived sessions.
 
 All inputs are optional (`--no-git`, `--no-ai`, `--provider`, and
 `--exclude-provider`). Missing default histories are silently skipped; a
@@ -53,7 +70,7 @@ The config file holds `source_roots`, `categories`, `category_mode`,
 [`allocate`](allocate.md#rates-and-when-they-go-stale)), `check_updates`, and `defaults`
 (below), plus the blocks for the newer commands, which
 [have their own section](#blocks-for-the-newer-commands): `engagements`, `issues`,
-`branches`, `timesheet`, `goals`, `insights` and `now`. `workstats ui`'s saved views are kept beside it as
+`branches`, `automated_prompts`, `timesheet`, `goals`, `insights` and `now`. `workstats ui`'s saved views are kept beside it as
 `views.json` — configuration, never cache — so `--rebuild-cache` and
 `--no-cache` leave them alone.
 
@@ -170,6 +187,24 @@ integration branch the others are measured against. Used by the `branch`,
 ```
 
 See [Branches and pull requests](branches.md#configuration).
+
+### Automated prompts
+
+Messages your own scripts send into a session look like prompts you typed, and
+would count as your time. Name how they start, and they no longer do:
+
+```json
+{"automated_prompts": {"pi": ["[nightly]", "Bot: "]}}
+```
+
+- Each entry is literal, case-sensitive text compared with the start of the
+  message, ignoring leading whitespace. A message that only mentions it later
+  still counts as yours.
+- At most 64 entries of at most 64 bytes. Only `pi` is supported.
+- The agent's work after such a message still counts as agent time.
+- Markers written by known tools, such as `[SYSTEM]` and `<system-reminder`, are
+  recognised without configuration.
+- Changing the list re-reads the Pi history once.
 
 ### Timesheet
 

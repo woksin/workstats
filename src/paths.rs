@@ -107,6 +107,10 @@ pub struct Config {
     /// Integration-branch settings; read by `branches`.
     #[serde(default)]
     pub branches: Option<serde_json::Value>,
+    /// Openings of messages the user's own automation writes, by provider; compiled by
+    /// `ai::prompts`.
+    #[serde(default)]
+    pub automated_prompts: Option<serde_json::Value>,
     /// Rounding and export settings for `workstats timesheet`.
     #[serde(default)]
     pub timesheet: Option<serde_json::Value>,

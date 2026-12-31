@@ -1,17 +1,21 @@
 //! Pi: `--<encoded cwd>--/<timestamp>_<uuid>.jsonl` session trees.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use super::archive::{discover_archives, for_archived_files};
+use super::prompts::{AutomatedPrompts, MAX_PROMPT_PREFIX_BYTES};
 use super::{
     MAX_JSONL_LINE_BYTES, ParsedFile, deserialize_maybe_number, discover_files, file_stem,
-    for_json_lines, load_files, read_bounded_line, safe_model, unknown_model,
+    for_json_lines, for_json_lines_in, load_files, read_bounded_line, safe_model, unknown_model,
+    unreadable_transcript,
 };
 use crate::cache::TranscriptCache;
 use crate::model::{ActivityPoint, Diagnostics, RawSession, Session, TokenEvent, TokenUsage};
@@ -169,11 +173,13 @@ impl<'de> Deserialize<'de> for MaybeNumber {
     }
 }
 
-/// How much of a user message is kept to test it against `PI_INJECTED_USER_PREFIXES`.
+/// How much of a user message is kept to test it against `PI_INJECTED_USER_PREFIXES` and
+/// the configured `automated_prompts`.
 ///
-/// The longest marker is well under this, and nothing longer is ever retained, so a
-/// multi-megabyte pasted prompt costs this many bytes rather than its own size.
-const MAX_PI_PROMPT_PREFIX_BYTES: usize = 64;
+/// The longest marker is well under this, no longer one can be configured, and nothing
+/// longer is ever retained, so a multi-megabyte pasted prompt costs this many bytes
+/// rather than its own size.
+const MAX_PI_PROMPT_PREFIX_BYTES: usize = MAX_PROMPT_PREFIX_BYTES;
 
 /// The classification of a message's `content`: whether a person could have written it,
 /// and a bounded prefix of its text.
@@ -304,11 +310,17 @@ pub fn discover_pi_files(root: &Path) -> Vec<PathBuf> {
     })
 }
 
+/// Reads the live sessions under `root` and those in archives kept anywhere below it.
+///
+/// Pi never deletes a session, so people move old ones into a `.tar.zst` or `.tar.gz` to
+/// get the space back. Without the archives a report over an older month would quietly
+/// shrink the day the files were packed.
 pub fn read_pi_sessions_indexed(
     root: &Path,
     resolver: &mut PathResolver,
     diagnostics: &mut Diagnostics,
-    cache: Option<&mut TranscriptCache>,
+    mut cache: Option<&mut TranscriptCache>,
+    automated: &AutomatedPrompts,
     since: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
 ) -> Vec<Session> {
@@ -316,20 +328,101 @@ pub fn read_pi_sessions_indexed(
         diagnostics.warn(format!("Pi history not found: {}", root.display()));
         return Vec::new();
     }
-    load_files(
+    let prompts = automated.pi_fingerprint();
+    let mut sessions = load_files(
         discover_pi_files(root),
         resolver,
         diagnostics,
-        cache,
+        cache.as_deref_mut(),
         "pi",
         // A delegated session's repository hint comes from its parent header,
         // so the cache context must change when that parent changes, appears,
         // or disappears even if the child transcript itself is untouched.
-        |path| pi_context_fingerprint(path, root),
+        |path| format!("{}{prompts}", pi_context_fingerprint(path, root)),
         since,
         until,
-        |path| parse_pi_file(path, root, MAX_JSONL_LINE_BYTES),
-    )
+        |path| parse_pi_file(path, root, automated, MAX_JSONL_LINE_BYTES),
+    );
+    let mut archives = discover_archives(root);
+    archives.retain(|path| may_hold_activity_since(path, since));
+    if archives.is_empty() {
+        return sessions;
+    }
+    let archived = load_files(
+        archives,
+        resolver,
+        diagnostics,
+        cache,
+        "pi",
+        |_| format!("pi-archive-v1{prompts}"),
+        since,
+        until,
+        |path| parse_pi_archive(path, root, automated, MAX_JSONL_LINE_BYTES),
+    );
+    let read = archived.len();
+    let added = archived_only(&sessions, archived);
+    if added.len() < read {
+        diagnostics.note(format!(
+            "{} archived Pi session(s) counted once: the same session is still in place or in another archive",
+            read - added.len()
+        ));
+    }
+    sessions.extend(added);
+    sessions
+}
+
+/// Whether an archive could hold anything from `since` on. An archive is written after
+/// the sessions in it, so one last changed before the window has nothing to add, and
+/// reading gigabytes to learn that is the one cost worth avoiding here. The day of slack
+/// is for clocks that disagree.
+fn may_hold_activity_since(path: &Path, since: Option<DateTime<Utc>>) -> bool {
+    let Some(since) = since else {
+        return true;
+    };
+    path.metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_or(true, |modified| {
+            DateTime::<Utc>::from(modified) >= since - Duration::days(1)
+        })
+}
+
+/// What makes an archived session the same one as a live or otherwise archived copy: the
+/// header's id and the file name. Not the whole path, because an archive can be made
+/// from a directory above or below the session root.
+fn pi_session_key(session: &Session) -> (String, String) {
+    let (id, path) = session
+        .session_id
+        .split_once(':')
+        .unwrap_or((&session.session_id, ""));
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    (id.to_string(), name.to_string())
+}
+
+/// The archived sessions that are not also live, each once. Between two archived copies
+/// the one with more activity is kept: a session resumed after it was packed, and packed
+/// again, repeats what the first copy holds.
+fn archived_only(live: &[Session], archived: Vec<Session>) -> Vec<Session> {
+    let live: HashSet<_> = live.iter().map(pi_session_key).collect();
+    let mut positions: HashMap<(String, String), usize> = HashMap::new();
+    let mut kept: Vec<Session> = Vec::new();
+    for session in archived {
+        let key = pi_session_key(&session);
+        if live.contains(&key) {
+            continue;
+        }
+        match positions.get(&key) {
+            Some(&position) => {
+                if session.points.len() > kept[position].points.len() {
+                    kept[position] = session;
+                }
+            }
+            None => {
+                positions.insert(key, kept.len());
+                kept.push(session);
+            }
+        }
+    }
+    kept
 }
 
 /// Openings of a `user` message that a machine wrote.
@@ -416,17 +509,125 @@ fn pi_parent_cwd(parent_session: &str, root: &Path) -> Option<String> {
 /// logged twice — so anything at or before the child's own header timestamp is dropped;
 /// see `PiSessionState::inherited`. Because the copy is what makes them duplicates,
 /// dropping them costs nothing: the parent file still reports every one of those turns.
-pub fn parse_pi_file(path: &Path, root: &Path, max_line_bytes: usize) -> ParsedFile {
+pub fn parse_pi_file(
+    path: &Path,
+    root: &Path,
+    automated: &AutomatedPrompts,
+    max_line_bytes: usize,
+) -> ParsedFile {
     let mut result = ParsedFile::default();
-    let mut state = PiSessionState::default();
+    let mut state = PiSessionState::new(automated);
     for_json_lines(path, max_line_bytes, &mut result, |record: PiRecord| {
         state.record(record)
     });
-    state.finish(path, root, &mut result);
+    state.finish(path, path, root, &mut result);
     result
 }
 
-struct PiSessionState {
+/// Reads every Pi session in one archive as if each still lay under `root`.
+///
+/// A damaged archive keeps the sessions read before the damage. It is counted as
+/// unreadable, which also keeps the partial result out of the cache.
+pub fn parse_pi_archive(
+    archive: &Path,
+    root: &Path,
+    automated: &AutomatedPrompts,
+    max_line_bytes: usize,
+) -> ParsedFile {
+    let mut result = ParsedFile::default();
+    let mut parents = ArchivedParents::default();
+    let outcome = for_archived_files(archive, |member, reader| {
+        if !is_pi_member(member) {
+            return Ok(());
+        }
+        let mut state = PiSessionState::new(automated);
+        let outcome = read_pi_member(archive, member, reader, max_line_bytes, &mut result, |r| {
+            state.record(r)
+        });
+        parents.add(member, state.cwd.as_deref());
+        let parent = state.parent_session.clone();
+        let before = result.sessions.len();
+        state.finish(&root.join(member), &archive.join(member), root, &mut result);
+        if let Some(session) = result.sessions.get_mut(before) {
+            session.source_file = archive.to_path_buf();
+            if let Some(parent) = parent.filter(|_| session.repository_hint_cwd.is_none()) {
+                parents.unresolved.push((before, parent));
+            }
+        }
+        outcome
+    });
+    parents.resolve(&mut result.sessions);
+    if let Err(error) = outcome {
+        unreadable_transcript(archive, &error, &mut result);
+    }
+    result
+}
+
+/// macOS `tar` stores extended attributes as `._name` beside each file; those are not
+/// transcripts whatever their extension says.
+fn is_pi_member(member: &Path) -> bool {
+    member
+        .extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("jsonl"))
+        && !member
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("._"))
+}
+
+fn read_pi_member(
+    archive: &Path,
+    member: &Path,
+    reader: &mut dyn Read,
+    max_line_bytes: usize,
+    result: &mut ParsedFile,
+    consume: impl FnMut(PiRecord),
+) -> io::Result<()> {
+    let mut reader = BufReader::with_capacity(128 * 1024, reader);
+    for_json_lines_in(
+        &mut reader,
+        &archive.join(member),
+        max_line_bytes,
+        result,
+        consume,
+    )
+}
+
+/// The working directories of the sessions in one archive, for the repository hint of a
+/// delegated session whose parent was packed with it and so is no longer on disk.
+#[derive(Default)]
+struct ArchivedParents {
+    by_name: HashMap<OsString, Vec<(PathBuf, String)>>,
+    /// Sessions by position whose recorded parent was not found on disk.
+    unresolved: Vec<(usize, String)>,
+}
+
+impl ArchivedParents {
+    fn add(&mut self, member: &Path, cwd: Option<&str>) {
+        if let (Some(name), Some(cwd)) = (member.file_name(), cwd) {
+            self.by_name
+                .entry(name.to_os_string())
+                .or_default()
+                .push((member.to_path_buf(), cwd.to_string()));
+        }
+    }
+
+    /// Run once the whole archive is read, because a child can be packed before its
+    /// parent. The recorded path is only compared with member names, never opened.
+    fn resolve(self, sessions: &mut [RawSession]) {
+        for (position, parent) in &self.unresolved {
+            let parent = Path::new(parent);
+            let cwd = parent
+                .file_name()
+                .and_then(|name| self.by_name.get(name))
+                .and_then(|members| members.iter().find(|(member, _)| parent.ends_with(member)))
+                .map(|(_, cwd)| cwd.clone());
+            sessions[*position].repository_hint_cwd = cwd;
+        }
+    }
+}
+
+struct PiSessionState<'a> {
+    automated: &'a AutomatedPrompts,
     session_id: Option<String>,
     cwd: Option<String>,
     version: Option<String>,
@@ -443,9 +644,10 @@ struct PiSessionState {
     inherited: u64,
 }
 
-impl Default for PiSessionState {
-    fn default() -> Self {
+impl<'a> PiSessionState<'a> {
+    fn new(automated: &'a AutomatedPrompts) -> Self {
         Self {
+            automated,
             session_id: None,
             cwd: None,
             version: None,
@@ -459,9 +661,7 @@ impl Default for PiSessionState {
             inherited: 0,
         }
     }
-}
 
-impl PiSessionState {
     fn record(&mut self, record: PiRecord) {
         match record.record_type.as_deref() {
             Some("session") => {
@@ -594,6 +794,7 @@ impl PiSessionState {
                 message.human_content
                     && self.parent_session.is_none()
                     && !pi_injected_prompt(&message.prefix)
+                    && !self.automated.matches_pi(&message.prefix)
             }
             "bashExecution" => self.parent_session.is_none(),
             _ => false,
@@ -619,12 +820,14 @@ impl PiSessionState {
         self.parent_session.is_some() && timestamp < started
     }
 
-    fn finish(self, path: &Path, root: &Path, result: &mut ParsedFile) {
+    /// `path` is where the session lives, or lived before it was archived, and decides its
+    /// identity; `label` is what a message to the user names.
+    fn finish(self, path: &Path, label: &Path, root: &Path, result: &mut ParsedFile) {
         if self.inherited > 0 {
             result.diagnostics.note(format!(
                 "{} inherited entr(ies) from a forked Pi session counted once, in the session they were recorded in: {}",
                 self.inherited,
-                path.display()
+                label.display()
             ));
         }
         if self.points.is_empty() {
@@ -688,6 +891,12 @@ mod tests {
     use crate::ai::{file_time_range, fixture, utc};
     use std::fs;
     use tempfile::tempdir;
+
+    /// The parser with no `automated_prompts` configured, which is what most tests are
+    /// about.
+    fn parse_pi_file(path: &Path, root: &Path, max_line_bytes: usize) -> ParsedFile {
+        super::parse_pi_file(path, root, &AutomatedPrompts::default(), max_line_bytes)
+    }
 
     /// Builds a Pi session file: a header followed by the given entries.
     fn pi_session(
@@ -1342,5 +1551,279 @@ mod tests {
             ),
             file_time_range(&parsed.sessions)
         );
+    }
+
+    const DAY: &str = "2026-01-01";
+
+    /// The text of a session with a prompt and a reply per minute from 10:00.
+    fn transcript(id: &str, cwd: &str, parent: Option<&str>, prompts: &[&str]) -> String {
+        let mut lines = vec![serde_json::json!({
+            "type": "session", "version": 3, "id": id, "cwd": cwd, "parentSession": parent,
+            "timestamp": format!("{DAY}T10:00:00.000Z")
+        })];
+        for (minute, prompt) in prompts.iter().enumerate() {
+            lines.push(pi_message(
+                "a",
+                &format!("{DAY}T10:{minute:02}:10.000Z"),
+                serde_json::json!({"role": "user", "content": prompt}),
+            ));
+            lines.push(pi_message(
+                "b",
+                &format!("{DAY}T10:{minute:02}:40.000Z"),
+                serde_json::json!({"role": "assistant", "model": "pi-test",
+                    "content": [{"type": "text", "text": "reply"}]}),
+            ));
+        }
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    fn tar_of(members: &[(&str, &str)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, content) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o600);
+            builder
+                .append_data(&mut header, name, content.as_bytes())
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    /// Compressed the way `zstd --long=27` does it, which needs a decoder that accepts
+    /// the larger window.
+    fn zstd_archive(path: &Path, members: &[(&str, &str)]) {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(27).unwrap();
+        io::Write::write_all(&mut encoder, &tar_of(members)).unwrap();
+        fs::write(path, encoder.finish().unwrap()).unwrap();
+    }
+
+    fn gzip_archive(path: &Path, members: &[(&str, &str)]) {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut encoder, &tar_of(members)).unwrap();
+        fs::write(path, encoder.finish().unwrap()).unwrap();
+    }
+
+    fn read(
+        root: &Path,
+        cache: Option<&mut TranscriptCache>,
+        automated: &AutomatedPrompts,
+        since: Option<DateTime<Utc>>,
+    ) -> (Vec<Session>, Diagnostics) {
+        let mut diagnostics = Diagnostics::default();
+        let sessions = read_pi_sessions_indexed(
+            root,
+            &mut PathResolver::with_home(Vec::new(), root.to_path_buf()),
+            &mut diagnostics,
+            cache,
+            automated,
+            since,
+            None,
+        );
+        (sessions, diagnostics)
+    }
+
+    fn openings(prefixes: &[&str]) -> AutomatedPrompts {
+        AutomatedPrompts::from_config(Some(&serde_json::json!({ "pi": prefixes }))).unwrap()
+    }
+
+    /// Packing a session must not change a report: the same id, directory and evidence
+    /// come out of the archive as came out of the file.
+    #[test]
+    fn a_pi_session_reads_the_same_from_an_archive() {
+        let none = AutomatedPrompts::default();
+        let text = transcript("one", "/tmp/project", None, &["first", "second"]);
+        let name = "--tmp-project--/2026-01-01T10-00-00-000Z_one.jsonl";
+
+        let live = tempdir().unwrap();
+        fs::create_dir(live.path().join("--tmp-project--")).unwrap();
+        fs::write(live.path().join(name), &text).unwrap();
+        let (expected, _) = read(live.path(), None, &none, None);
+        let expected = &expected[0];
+
+        let dotted = format!("./{name}");
+        let members = [
+            (dotted.as_str(), text.as_str()),
+            (
+                "--tmp-project--/._2026-01-01T10-00-00-000Z_one.jsonl",
+                "\u{0}",
+            ),
+            ("--tmp-project--/notes.txt", "not a session"),
+        ];
+        for (file, write) in [
+            ("old.tar.zst", zstd_archive as fn(&Path, &[(&str, &str)])),
+            ("old.tar.gz", gzip_archive),
+            ("old.TGZ", gzip_archive),
+        ] {
+            let root = tempdir().unwrap();
+            let directory = root.path().join("_archive");
+            fs::create_dir(&directory).unwrap();
+            write(&directory.join(file), &members);
+            let (sessions, diagnostics) = read(root.path(), None, &none, None);
+            assert_eq!(1, sessions.len(), "{file}");
+            assert_eq!(0, diagnostics.malformed_lines, "{file}");
+            let session = &sessions[0];
+            assert_eq!(expected.session_id, session.session_id);
+            assert_eq!(expected.cwd, session.cwd);
+            assert_eq!(expected.points, session.points);
+            assert_eq!(expected.human_points, session.human_points);
+            assert_eq!(2, session.human_points.len());
+        }
+    }
+
+    #[test]
+    fn a_pi_session_is_counted_once_however_many_copies_there_are() {
+        let root = tempdir().unwrap();
+        let live = "--p--/2026-01-01T10-00-00-000Z_live.jsonl";
+        let packed = "--p--/2026-01-01T10-00-00-000Z_packed.jsonl";
+        let resumed = transcript("live", "/tmp/p", None, &["a", "b", "c"]);
+        let before = transcript("live", "/tmp/p", None, &["a"]);
+        let short = transcript("packed", "/tmp/p", None, &["a"]);
+        let long = transcript("packed", "/tmp/p", None, &["a", "b"]);
+        fs::create_dir(root.path().join("--p--")).unwrap();
+        fs::write(root.path().join(live), &resumed).unwrap();
+        zstd_archive(
+            &root.path().join("1.tar.zst"),
+            &[(live, &before), (packed, &short)],
+        );
+        // Made from the directory above the session root, so the paths differ.
+        zstd_archive(
+            &root.path().join("2.tar.zst"),
+            &[(&format!("sessions/{packed}"), &long)],
+        );
+
+        let (sessions, diagnostics) = read(root.path(), None, &AutomatedPrompts::default(), None);
+        let mut prompts: Vec<_> = sessions
+            .iter()
+            .map(|session| (pi_session_key(session).0, session.human_points.len()))
+            .collect();
+        prompts.sort();
+        assert_eq!(
+            vec![("live".to_string(), 3), ("packed".to_string(), 2)],
+            prompts
+        );
+        assert!(diagnostics.notes[0].starts_with("2 archived Pi session(s)"));
+        assert!(diagnostics.messages.is_empty());
+    }
+
+    #[test]
+    fn an_archived_delegated_session_keeps_its_parents_repository_and_no_prompts() {
+        let root = tempdir().unwrap();
+        let archive = root.path().join("old.tar.zst");
+        let parent = "--p--/2026-01-01T09-00-00-000Z_parent.jsonl";
+        zstd_archive(
+            &archive,
+            &[
+                // Packed before the parent it names.
+                (
+                    "--gone--/2026-01-01T10-00-00-000Z_child.jsonl",
+                    &transcript(
+                        "child",
+                        "/tmp/gone",
+                        Some(&format!("/home/me/.pi/agent/sessions/{parent}")),
+                        &["delegated"],
+                    ),
+                ),
+                (parent, &transcript("parent", "/tmp/p", None, &["typed"])),
+            ],
+        );
+        let parsed = parse_pi_archive(
+            &archive,
+            root.path(),
+            &AutomatedPrompts::default(),
+            MAX_JSONL_LINE_BYTES,
+        );
+        let child = &parsed.sessions[0];
+        assert!(child.is_subagent);
+        assert!(child.human_points.is_empty());
+        assert_eq!(Some("/tmp/p"), child.repository_hint_cwd.as_deref());
+        assert_eq!(archive, child.source_file);
+    }
+
+    /// What was read before the damage still counts, but it is reported and never cached,
+    /// or a half-copied archive would stay half-read after it was replaced.
+    #[test]
+    fn a_damaged_pi_archive_is_reported_and_not_cached() {
+        let root = tempdir().unwrap();
+        let archive = root.path().join("old.tar.gz");
+        let first = transcript("one", "/tmp/p", None, &["a"]);
+        gzip_archive(&archive, &[("--p--/one.jsonl", &first)]);
+        let bytes = fs::read(&archive).unwrap();
+        fs::write(&archive, &bytes[..bytes.len() - 6]).unwrap();
+        fs::write(root.path().join("junk.tar.zst"), "not an archive").unwrap();
+
+        let database = tempdir().unwrap();
+        let mut cache =
+            TranscriptCache::open(&database.path().join("index.sqlite3"), false).unwrap();
+        for _ in 0..2 {
+            let (sessions, diagnostics) = read(
+                root.path(),
+                Some(&mut cache),
+                &AutomatedPrompts::default(),
+                None,
+            );
+            assert_eq!(1, sessions.len());
+            assert_eq!(2, diagnostics.unreadable_files);
+            assert_eq!(0, diagnostics.cache_hits);
+            assert_eq!(0, diagnostics.cache_writes);
+            assert!(
+                diagnostics
+                    .messages
+                    .iter()
+                    .any(|message| message.contains("old.tar.gz"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_pi_archive_older_than_the_window_is_not_opened() {
+        let root = tempdir().unwrap();
+        // Unreadable, so opening it would be reported.
+        fs::write(root.path().join("junk.tar.zst"), "not an archive").unwrap();
+        let none = AutomatedPrompts::default();
+        let later = Utc::now() + Duration::days(3);
+        let (_, diagnostics) = read(root.path(), None, &none, Some(later));
+        assert_eq!(0, diagnostics.unreadable_files);
+        let (_, diagnostics) = read(root.path(), None, &none, Some(Utc::now()));
+        assert_eq!(1, diagnostics.unreadable_files);
+    }
+
+    /// The prompts are counted while parsing, so a cached parse is only an answer for the
+    /// rules it was made with.
+    #[test]
+    fn configured_openings_are_not_prompts_even_from_the_cache() {
+        let root = tempdir().unwrap();
+        let name = "--p--/2026-01-01T10-00-00-000Z_live.jsonl";
+        let prompts = ["Bot: check the queue", "why did Bot: say that?"];
+        fs::create_dir(root.path().join("--p--")).unwrap();
+        fs::write(
+            root.path().join(name),
+            transcript("live", "/tmp/p", None, &prompts),
+        )
+        .unwrap();
+        zstd_archive(
+            &root.path().join("old.tar.zst"),
+            &[(
+                "--p--/packed.jsonl",
+                &transcript("packed", "/tmp/p", None, &prompts),
+            )],
+        );
+
+        let database = tempdir().unwrap();
+        let mut cache =
+            TranscriptCache::open(&database.path().join("index.sqlite3"), false).unwrap();
+        let none = AutomatedPrompts::default();
+        let bot = openings(&["Bot:"]);
+        for (rules, expected, hits) in [(&none, 2, 0), (&bot, 1, 0), (&bot, 1, 2), (&none, 2, 0)] {
+            let (sessions, diagnostics) = read(root.path(), Some(&mut cache), rules, None);
+            assert_eq!(2, sessions.len());
+            for session in &sessions {
+                assert_eq!(expected, session.human_points.len());
+                // Still work the agent did.
+                assert_eq!(4, session.points.len());
+            }
+            assert_eq!(hits, diagnostics.cache_hits);
+        }
     }
 }
