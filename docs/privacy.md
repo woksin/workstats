@@ -31,6 +31,11 @@ What `workstats` reads, what it never reads, and the one place file contents are
 - Codex, Copilot, and OpenCode SQLite databases are opened read-only;
 - known credential locations such as `auth.json`, `secrets.json`, `.env`,
   `~/.config/github-copilot/`, and key stores are never discovery targets;
+- archives of Pi sessions are read in memory and never unpacked to disk; only
+  the `.jsonl` files in them are parsed, for the same fields as a live session;
+- the first 64 bytes of a Pi user message are compared with the known and
+  [configured](configuration.md#automated-prompts) openings of automated
+  messages while parsing, and are never stored;
 - malformed and oversized transcript records degrade safely;
 - CSV cells are neutralized against spreadsheet formula injection;
 - **branch names** are read from the few fields that hold them (Claude, Codex

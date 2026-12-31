@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
+use super::archive::is_archive;
 use super::{
     MAX_JSONL_LINE_BYTES, read_bounded_line, sqlite_columns, sqlite_table_exists, sqlite_text,
 };
@@ -55,6 +56,7 @@ pub(crate) fn read_titles(
     let mut copilot: HashMap<PathBuf, HashMap<String, Vec<SessionKey>>> = HashMap::new();
     let mut codex: HashMap<String, Vec<SessionKey>> = HashMap::new();
     let mut codex_homes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut archived = 0_usize;
     for session in sessions {
         if !providers.contains(&session.provider) {
             continue;
@@ -63,6 +65,12 @@ pub(crate) fn read_titles(
         // (an empty source file), so they have no title to read. That is not
         // a failure, and one warning per session would bury the real ones.
         if session.source_file.as_os_str().is_empty() {
+            continue;
+        }
+        // An archive holds many sessions, and finding one title would mean decompressing
+        // all of it again.
+        if is_archive(&session.source_file) {
+            archived += 1;
             continue;
         }
         let key = (session.provider.clone(), session.session_id.clone());
@@ -139,6 +147,11 @@ pub(crate) fn read_titles(
             }
             _ => {}
         }
+    }
+    if archived > 0 {
+        warnings.push(format!(
+            "{archived} archived session(s) have no title: titles are not read from archives"
+        ));
     }
     for (database, wanted) in opencode {
         match opencode_titles(&database, &wanted) {
@@ -537,6 +550,21 @@ mod tests {
         let refs: Vec<&Session> = sessions.iter().collect();
         let titles = read_titles(&refs, &only("pi"), None, &mut Vec::new());
         assert_eq!(Some("Second"), titles.values().next().map(String::as_str));
+    }
+
+    #[test]
+    fn archived_sessions_are_named_in_one_warning_and_not_read() {
+        // The file does not exist, so reading it would warn about each.
+        let archive = PathBuf::from("/nonexistent/old.tar.zst");
+        let sessions = [
+            session("pi", "a", archive.clone()),
+            session("pi", "b", archive),
+        ];
+        let refs: Vec<&Session> = sessions.iter().collect();
+        let mut warnings = Vec::new();
+        assert!(read_titles(&refs, &only("pi"), None, &mut warnings).is_empty());
+        assert_eq!(1, warnings.len(), "{warnings:?}");
+        assert!(warnings[0].starts_with("2 archived"), "{warnings:?}");
     }
 
     #[test]

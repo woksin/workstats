@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::aggregate::{BuiltReport, Timeline, build_report_with_human_time_explanation};
+use crate::ai::prompts::AutomatedPrompts;
 use crate::ai::{
     read_claude_sessions_indexed, read_codex_sessions_indexed, read_copilot_sessions_indexed,
     read_copilot_vscode_sessions_indexed, read_event_sessions_indexed,
@@ -353,6 +354,7 @@ struct Prepared {
     rules: Vec<SourceRule>,
     aliases: ProjectAliases,
     rate_overrides: pricing::RateOverrides,
+    automated_prompts: AutomatedPrompts,
     diagnostics: Diagnostics,
     transcript_cache: Option<TranscriptCache>,
 }
@@ -583,6 +585,7 @@ fn prepare(
     let rules = configured_rules(&config, &arguments.source_rule)?;
     let aliases = config.compiled_project_aliases(&home_dir())?;
     let rate_overrides = config.compiled_model_rates()?;
+    let automated_prompts = AutomatedPrompts::from_config(config.automated_prompts.as_ref())?;
     let cache_path = arguments.cache.clone().unwrap_or_else(default_cache_path);
     if arguments.rebuild_cache {
         progress.set("Rebuilding transcript index");
@@ -629,6 +632,7 @@ fn prepare(
         rules,
         aliases,
         rate_overrides,
+        automated_prompts,
         diagnostics,
         transcript_cache,
     })
@@ -954,6 +958,7 @@ fn scan_window(
                         &mut resolver,
                         diagnostics,
                         transcript_cache.as_mut(),
+                        &scan.automated_prompts,
                         window.0,
                         window.1,
                     ),
